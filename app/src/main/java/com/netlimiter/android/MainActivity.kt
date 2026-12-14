@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
+import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -39,11 +40,17 @@ import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import kotlinx.coroutines.delay
 
+enum class RuleState {
+    NONE,    // لم يتم الضغط على شيء -> يعمل بصورة طبيعية
+    ALLOW,   // علامة صح (✓) -> سماح / تفعيل القاعدة
+    BLOCK    // علامة خطأ (✕) -> إيقاف وحظر الإنترنت
+}
+
 enum class SortOption(val label: String) {
     SPEED("السرعة الحالية"),
     USAGE("الأكثر استهلاكاً"),
     NAME("الاسم (أ-ي)"),
-    LIMITED("المقيدة والمحظورة")
+    LIMITED("القواعد المفعّلة")
 }
 
 enum class SpeedUnit(val label: String, val multiplierToBytes: Long) {
@@ -58,13 +65,15 @@ data class AppRuleModel(
     val packageName: String,
     val icon: Drawable,
     val isSystem: Boolean,
-    var isBlocked: Boolean = false,
+    var ruleState: RuleState = RuleState.NONE,
     var downLimitBytes: Long = 0L,
     var upLimitBytes: Long = 0L,
     var currentDownSpeed: Long = 0L,
     var currentUpSpeed: Long = 0L,
     var totalDownBytes: Long = 0L,
-    var totalUpBytes: Long = 0L
+    var totalUpBytes: Long = 0L,
+    var lastRxBytes: Long = 0L,
+    var lastTxBytes: Long = 0L
 )
 
 class MainActivity : ComponentActivity() {
@@ -114,29 +123,42 @@ fun NetLimiterProScreen() {
         apps = installed.mapNotNull { info ->
             if (info.packageName == context.packageName) return@mapNotNull null
             val isSys = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+            val rx = TrafficStats.getUidRxBytes(info.uid).coerceAtLeast(0L)
+            val tx = TrafficStats.getUidTxBytes(info.uid).coerceAtLeast(0L)
             AppRuleModel(
                 uid = info.uid,
                 name = pm.getApplicationLabel(info).toString(),
                 packageName = info.packageName,
                 icon = pm.getApplicationIcon(info),
-                isSystem = isSys
+                isSystem = isSys,
+                lastRxBytes = rx,
+                lastTxBytes = tx
             )
         }
     }
 
-    LaunchedEffect(isVpnRunning) {
+    // تحديث السرعة والاستهلاك الحقيقي من النظام كل ثانية
+    LaunchedEffect(Unit) {
         while (true) {
-            if (isVpnRunning) {
-                apps.forEach { app ->
-                    val stats = TrafficEngine.getAppStats(app.uid)
-                    app.currentDownSpeed = stats[0]
-                    app.currentUpSpeed = stats[1]
-                    app.totalDownBytes = stats[2]
-                    app.totalUpBytes = stats[3]
+            delay(1000)
+            apps.forEach { app ->
+                val currentRx = TrafficStats.getUidRxBytes(app.uid).coerceAtLeast(0L)
+                val currentTx = TrafficStats.getUidTxBytes(app.uid).coerceAtLeast(0L)
+                if (app.ruleState == RuleState.BLOCK) {
+                    app.currentDownSpeed = 0L
+                    app.currentUpSpeed = 0L
+                } else {
+                    val dRx = (currentRx - app.lastRxBytes).coerceAtLeast(0L)
+                    val dTx = (currentTx - app.lastTxBytes).coerceAtLeast(0L)
+                    app.currentDownSpeed = dRx
+                    app.currentUpSpeed = dTx
+                    app.totalDownBytes += dRx
+                    app.totalUpBytes += dTx
                 }
-                tick++
+                app.lastRxBytes = currentRx
+                app.lastTxBytes = currentTx
             }
-            delay(750)
+            tick++
         }
     }
 
@@ -150,7 +172,11 @@ fun NetLimiterProScreen() {
             SortOption.USAGE -> filtered.sortedByDescending { it.totalDownBytes + it.totalUpBytes }
             SortOption.NAME -> filtered.sortedBy { it.name.lowercase() }
             SortOption.LIMITED -> filtered.sortedByDescending {
-                (if (it.isBlocked) 2 else 0) + (if (it.downLimitBytes > 0 || it.upLimitBytes > 0) 1 else 0)
+                when (it.ruleState) {
+                    RuleState.BLOCK -> 3
+                    RuleState.ALLOW -> 2
+                    RuleState.NONE -> if (it.downLimitBytes > 0 || it.upLimitBytes > 0) 1 else 0
+                }
             }
         }
     }
@@ -206,7 +232,6 @@ fun NetLimiterProScreen() {
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF131A2A))
                 )
 
-                // شريط البحث والفرز
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -229,7 +254,6 @@ fun NetLimiterProScreen() {
                     )
                 }
 
-                // أزرار الترتيب (Sort Bar)
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -253,7 +277,6 @@ fun NetLimiterProScreen() {
                     }
                 }
 
-                // ترويسة الجدول على غرار NetLimiter
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -264,7 +287,7 @@ fun NetLimiterProScreen() {
                     Text("التطبيق / الاستهلاك", color = Color(0xFF64748B), fontSize = 11.sp, modifier = Modifier.weight(1.4f))
                     Text("التنزيل (DL)", color = Color(0xFF00E676), fontSize = 11.sp, modifier = Modifier.weight(0.9f))
                     Text("الرفع (UL)", color = Color(0xFF00E5FF), fontSize = 11.sp, modifier = Modifier.weight(0.9f))
-                    Text("حظر", color = Color(0xFFFF5252), fontSize = 11.sp)
+                    Text("الحالة", color = Color(0xFFE2E8F0), fontSize = 11.sp)
                 }
                 HorizontalDivider(color = Color(0xFF1E293B))
             }
@@ -280,9 +303,25 @@ fun NetLimiterProScreen() {
                     app = app,
                     maxSpeedReference = maxAppSpeed,
                     onEditLimits = { selectedAppForEdit = app },
-                    onToggleBlock = { blocked ->
-                        app.isBlocked = blocked
-                        TrafficEngine.setAppRule(app.uid, app.isBlocked, app.downLimitBytes / 1024L, app.upLimitBytes / 1024L)
+                    onCycleRuleState = {
+                        // التبديل بين: طبيعي (فارغ) -> سماح (✓) -> إيقاف/حظر (✕) -> طبيعي (فارغ)
+                        app.ruleState = when (app.ruleState) {
+                            RuleState.NONE -> RuleState.ALLOW
+                            RuleState.ALLOW -> RuleState.BLOCK
+                            RuleState.BLOCK -> RuleState.NONE
+                        }
+                        if (app.ruleState == RuleState.BLOCK) {
+                            LocalVpnService.blockedPackages.add(app.packageName)
+                        } else {
+                            LocalVpnService.blockedPackages.remove(app.packageName)
+                        }
+                        LocalVpnService.instance?.restartVpnInterface()
+                        TrafficEngine.setAppRule(
+                            app.uid,
+                            app.ruleState == RuleState.BLOCK,
+                            app.downLimitBytes / 1024L,
+                            app.upLimitBytes / 1024L
+                        )
                         tick++
                     }
                 )
@@ -298,9 +337,12 @@ fun NetLimiterProScreen() {
             onSave = { downBytes, upBytes ->
                 targetApp.downLimitBytes = downBytes
                 targetApp.upLimitBytes = upBytes
+                if ((downBytes > 0 || upBytes > 0) && targetApp.ruleState == RuleState.NONE) {
+                    targetApp.ruleState = RuleState.ALLOW
+                }
                 TrafficEngine.setAppRule(
                     targetApp.uid,
-                    targetApp.isBlocked,
+                    targetApp.ruleState == RuleState.BLOCK,
                     if (downBytes > 0) (downBytes / 1024L).coerceAtLeast(1L) else 0L,
                     if (upBytes > 0) (upBytes / 1024L).coerceAtLeast(1L) else 0L
                 )
@@ -316,12 +358,11 @@ fun NetLimiterRow(
     app: AppRuleModel,
     maxSpeedReference: Long,
     onEditLimits: () -> Unit,
-    onToggleBlock: (Boolean) -> Unit
+    onCycleRuleState: () -> Unit
 ) {
     val speedRatio = ((app.currentDownSpeed + app.currentUpSpeed).toFloat() / maxSpeedReference.toFloat()).coerceIn(0f, 1f)
 
     Box(modifier = Modifier.fillMaxWidth()) {
-        // شريط خلفية حي يوضح كثافة السحب مثل NetLimiter
         if (speedRatio > 0.01f) {
             Box(
                 modifier = Modifier
@@ -338,7 +379,6 @@ fun NetLimiterRow(
                 .padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // معلومات التطبيق
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1.4f)) {
                 val bitmap = remember(app.packageName) { app.icon.toBitmap(72, 72).asImageBitmap() }
                 Image(bitmap = bitmap, contentDescription = null, modifier = Modifier.size(34.dp).clip(RoundedCornerShape(6.dp)))
@@ -346,7 +386,11 @@ fun NetLimiterRow(
                 Column {
                     Text(
                         text = app.name,
-                        color = if (app.isBlocked) Color(0xFFFF5252) else Color.White,
+                        color = when (app.ruleState) {
+                            RuleState.BLOCK -> Color(0xFFFF5252)
+                            RuleState.ALLOW -> Color(0xFF00E676)
+                            RuleState.NONE -> Color.White
+                        },
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -361,7 +405,6 @@ fun NetLimiterRow(
                 }
             }
 
-            // عمود التنزيل + الحد الأقصى
             Column(modifier = Modifier.weight(0.9f)) {
                 Text(
                     text = formatRate(app.currentDownSpeed),
@@ -376,7 +419,7 @@ fun NetLimiterRow(
                     modifier = Modifier.padding(top = 2.dp)
                 ) {
                     Text(
-                        text = if (app.downLimitBytes > 0) "حد: ${formatRate(app.downLimitBytes)}" else "غير مقيد",
+                        text = if (app.downLimitBytes > 0) "حد: ${formatRate(app.downLimitBytes)}" else "طبيعي",
                         color = if (app.downLimitBytes > 0) Color(0xFFFFAB00) else Color(0xFF94A3B8),
                         fontSize = 9.sp,
                         fontFamily = FontFamily.Monospace,
@@ -385,7 +428,6 @@ fun NetLimiterRow(
                 }
             }
 
-            // عمود الرفع + الحد الأقصى
             Column(modifier = Modifier.weight(0.9f)) {
                 Text(
                     text = formatRate(app.currentUpSpeed),
@@ -400,7 +442,7 @@ fun NetLimiterRow(
                     modifier = Modifier.padding(top = 2.dp)
                 ) {
                     Text(
-                        text = if (app.upLimitBytes > 0) "حد: ${formatRate(app.upLimitBytes)}" else "غير مقيد",
+                        text = if (app.upLimitBytes > 0) "حد: ${formatRate(app.upLimitBytes)}" else "طبيعي",
                         color = if (app.upLimitBytes > 0) Color(0xFFFFAB00) else Color(0xFF94A3B8),
                         fontSize = 9.sp,
                         fontFamily = FontFamily.Monospace,
@@ -409,19 +451,37 @@ fun NetLimiterRow(
                 }
             }
 
-            // مربع الحظر الفوري
-            Checkbox(
-                checked = app.isBlocked,
-                onCheckedChange = { onToggleBlock(it) },
-                colors = CheckboxDefaults.colors(
-                    checkedColor = Color(0xFFFF1744),
-                    uncheckedColor = Color(0xFF475569)
-                ),
-                modifier = Modifier.size(28.dp)
-            )
+            // زر ثلاثي الحالات: فارغ (طبيعي) | صح أخضر (✓ سماح) | خطأ أحمر (✕ إيقاف)
+            val (boxBg, borderColor, iconVector, iconTint) = when (app.ruleState) {
+                RuleState.NONE -> Quad(Color(0xFF1E293B), Color(0xFF475569), null, Color.Transparent)
+                RuleState.ALLOW -> Quad(Color(0xFF00C853).copy(alpha = 0.2f), Color(0xFF00E676), Icons.Default.Check, Color(0xFF00E676))
+                RuleState.BLOCK -> Quad(Color(0xFFFF1744).copy(alpha = 0.2f), Color(0xFFFF1744), Icons.Default.Close, Color(0xFFFF5252))
+            }
+
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = boxBg,
+                border = BorderStroke(1.5.dp, borderColor),
+                modifier = Modifier
+                    .size(30.dp)
+                    .clickable { onCycleRuleState() }
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (iconVector != null) {
+                        Icon(
+                            imageVector = iconVector,
+                            contentDescription = null,
+                            tint = iconTint,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 }
+
+private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
 @Composable
 fun SpeedLimitDialog(
@@ -449,7 +509,6 @@ fun SpeedLimitDialog(
             Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text("اترك الحقل فارغاً أو 0 لإلغاء التقييد (سرعة مفتوحة).", color = Color(0xFF94A3B8), fontSize = 12.sp)
 
-                // إدخال سرعة التنزيل
                 Text("الحد الأقصى للتنزيل (Download):", color = Color(0xFF00E676), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
@@ -463,7 +522,6 @@ fun SpeedLimitDialog(
                     UnitSelector(selectedUnit = downUnit, onUnitSelected = { downUnit = it })
                 }
 
-                // إدخال سرعة الرفع
                 Text("الحد الأقصى للرفع (Upload):", color = Color(0xFF00E5FF), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
