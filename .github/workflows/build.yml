@@ -19,22 +19,16 @@ jobs:
         java-version: '17'
         distribution: 'temurin'
 
-    - name: Setup Android SDK
-      uses: android-actions/setup-android@v3
-
-    - name: Install NDK and CMake
-      run: |
-        sdkmanager --install "ndk;26.1.10909125" "cmake;3.22.1"
-
-    - name: Build Debug APK with Gradle
+    - name: Setup Gradle
       uses: gradle/actions/setup-gradle@v3
       with:
         gradle-version: '8.5'
-    - run: gradle assembleDebug
+
+    - name: Build Debug APK
+      run: gradle assembleDebug
 
     - name: Upload APK Artifact
       uses: actions/upload-artifact@v4
       with:
         name: NetLimiter-Android-APK
         path: app/build/outputs/apk/debug/app-debug.apk
-        
